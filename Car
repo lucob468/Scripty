@@ -1,0 +1,179 @@
+-- SUPERCAR SPAWNER
+-- Place this LocalScript in StarterPlayerScripts, then press Play.
+-- Client-only: other players will not see this model.
+-- Sit in the seat to drive with Roblox's standard vehicle controls.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local player = Players.LocalPlayer
+local character = player.Character or player.CharacterAdded:Wait()
+local root = character:WaitForChild("HumanoidRootPart")
+
+local old = workspace:FindFirstChild("Supercar_" .. player.UserId)
+if old then old:Destroy() end
+local car = Instance.new("Model")
+car.Name = "Supercar_" .. player.UserId
+car.Parent = workspace
+
+local paint = Color3.fromRGB(226, 35, 26)
+local carbon = Color3.fromRGB(20, 23, 28)
+local alloy = Color3.fromRGB(190, 202, 213)
+local glass = Color3.fromRGB(28, 48, 61)
+local front = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+if front.Magnitude < 0.01 then front = Vector3.new(0, 0, -1) end
+front = front.Unit
+local origin = root.Position + front * 12
+local params = RaycastParams.new()
+params.FilterType = Enum.RaycastFilterType.Exclude
+params.FilterDescendantsInstances = {character, car}
+local ground = workspace:Raycast(origin + Vector3.new(0, 15, 0),
+    Vector3.new(0, -100, 0), params)
+local height = ground and ground.Position.Y or (root.Position.Y - 3)
+origin = Vector3.new(origin.X, height + 1.15, origin.Z)
+local pose = CFrame.lookAt(origin, origin + front)
+local pieces = {}
+local wheels = {}
+
+local function part(name, size, cf, color, material, shape)
+    local p = Instance.new("Part")
+    p.Name = name
+    p.Size = size
+    p.Color = color
+    p.Material = material or Enum.Material.SmoothPlastic
+    p.Shape = shape or Enum.PartType.Block
+    p.Anchored = true
+    p.CanCollide = true
+    p.TopSurface = Enum.SurfaceType.Smooth
+    p.BottomSurface = Enum.SurfaceType.Smooth
+    p.CFrame = pose * cf
+    p.Parent = car
+    table.insert(pieces, {part = p, offset = cf})
+    return p
+end
+
+local function block(name, size, x, y, z, color, material)
+    return part(name, size, CFrame.new(x, y, z), color, material)
+end
+
+local chassis = block("Carbon chassis", Vector3.new(6.5, 0.45, 11), 0, 0, 0, carbon)
+car.PrimaryPart = chassis
+block("Low body", Vector3.new(6.7, 0.65, 9.8), 0, 0.45, 0, paint)
+part("Sloping hood", Vector3.new(6.2, 0.35, 3.8),
+    CFrame.new(0, 0.88, -3.1) * CFrame.Angles(math.rad(-6), 0, 0), paint)
+block("Rear deck", Vector3.new(6.2, 0.4, 3), 0, 0.95, 3.5, paint)
+block("Roof", Vector3.new(4.7, 0.25, 2.8), 0, 2.25, 0.1, paint)
+local windshield = part("Tinted windshield", Vector3.new(4.8, 1.6, 0.12),
+    CFrame.new(0, 1.65, -1.65) * CFrame.Angles(math.rad(-32), 0, 0), glass, Enum.Material.Glass)
+windshield.Transparency = 0.3
+local rearGlass = part("Rear glass", Vector3.new(4.8, 1.25, 0.12),
+    CFrame.new(0, 1.65, 1.7) * CFrame.Angles(math.rad(35), 0, 0), glass, Enum.Material.Glass)
+rearGlass.Transparency = 0.3
+
+for _, side in ipairs({-1, 1}) do
+    local x = side * 2.45
+    local window = block("Side window", Vector3.new(0.12, 1.15, 2.8), x, 1.65, 0, glass, Enum.Material.Glass)
+    window.Transparency = 0.25
+    block("Door", Vector3.new(0.18, 0.7, 3.4), side * 3.36, 0.75, 0, paint)
+    block("Door handle", Vector3.new(0.12, 0.08, 0.5), side * 3.48, 1, 0.7, alloy, Enum.Material.Metal)
+    block("Side skirt", Vector3.new(0.3, 0.22, 7), side * 3.48, -0.1, 0, carbon)
+    block("Mirror arm", Vector3.new(0.5, 0.12, 0.15), side * 2.8, 1.5, -1.2, carbon)
+    block("Mirror", Vector3.new(0.5, 0.28, 0.6), side * 3.1, 1.55, -1.2, paint)
+    block("Side intake", Vector3.new(0.08, 0.4, 1.2), side * 3.47, 0.7, 2, carbon)
+    for _, z in ipairs({-3.4, 3.4}) do
+        block("Fender", Vector3.new(1, 0.35, 2.7), side * 2.9, 0.95, z, paint)
+    end
+    block("Headlight", Vector3.new(2.1, 0.16, 0.1), side * 1.95, 0.65, -5.01,
+        Color3.fromRGB(200, 245, 255), Enum.Material.Neon)
+    block("Tail light", Vector3.new(2.4, 0.13, 0.1), side * 1.8, 0.75, 5.02,
+        Color3.fromRGB(255, 35, 35), Enum.Material.Neon)
+    block("Spoiler support", Vector3.new(0.18, 0.85, 0.28), side * 2.1, 1.5, 4.5, carbon)
+    part("Exhaust", Vector3.new(0.6, 0.45, 0.45),
+        CFrame.new(side * 2.3, 0.05, 5.3) * CFrame.Angles(0, math.rad(90), 0),
+        alloy, Enum.Material.Metal, Enum.PartType.Cylinder)
+end
+block("Front splitter", Vector3.new(7.1, 0.15, 1.1), 0, -0.2, -5.1, carbon)
+block("Front grille", Vector3.new(3, 0.38, 0.12), 0, 0.25, -5.05, carbon)
+block("Rear diffuser", Vector3.new(6.5, 0.3, 0.7), 0, -0.1, 5.2, carbon)
+block("Rear wing", Vector3.new(7.2, 0.18, 0.85), 0, 1.98, 4.5, carbon)
+for i = -2, 2 do
+    block("Diffuser fin", Vector3.new(0.08, 0.45, 0.8), i * 0.65, -0.25, 5.15, carbon)
+    block("Engine vent", Vector3.new(3.2, 0.05, 0.12), 0, 1.18, 2.5 + i * 0.25, carbon)
+end
+
+-- Custom wheels: rubber tires, polished lips, hubs and ten spokes.
+for _, side in ipairs({-1, 1}) do
+    for _, z in ipairs({-3.4, 3.4}) do
+        local center = CFrame.new(side * 3.35, 0, z)
+        local wheel = {}
+        local function wheelPart(name, size, offset, color, material, shape)
+            local p = part(name, size, center * offset, color, material, shape)
+            p.CanCollide = false
+            table.insert(wheel, {part = p, offset = offset})
+        end
+        wheelPart("Performance tire", Vector3.new(0.8, 2.25, 2.25),
+            CFrame.new(), carbon, Enum.Material.Rubber, Enum.PartType.Cylinder)
+        wheelPart("Alloy rim", Vector3.new(0.84, 1.7, 1.7),
+            CFrame.new(), alloy, Enum.Material.Metal, Enum.PartType.Cylinder)
+        wheelPart("Dark rim inset", Vector3.new(0.86, 1.43, 1.43),
+            CFrame.new(), carbon, Enum.Material.Metal, Enum.PartType.Cylinder)
+        wheelPart("Center hub", Vector3.new(0.93, 0.38, 0.38),
+            CFrame.new(), alloy, Enum.Material.Metal, Enum.PartType.Cylinder)
+        for n = 0, 9 do
+            local angle = n * math.pi / 5
+            local spoke = CFrame.Angles(angle, 0, 0) * CFrame.new(side * 0.45, 0.43, 0)
+            wheelPart("Forged spoke", Vector3.new(0.08, 0.65, 0.11),
+                spoke, alloy, Enum.Material.Metal)
+        end
+        table.insert(wheels, {center = center, pieces = wheel, front = z < 0})
+    end
+end
+
+local seat = Instance.new("VehicleSeat")
+seat.Name = "Driver"
+seat.Size = Vector3.new(2, 0.45, 2)
+seat.Color = carbon
+seat.Anchored = true
+seat.CFrame = pose * CFrame.new(0, 0.8, 0.2)
+seat.Parent = car
+seat.HeadsUpDisplay = true
+table.insert(pieces, {part = seat, offset = CFrame.new(0, 0.8, 0.2)})
+-- The arcade controller moves this anchored client-only model.
+-- This avoids server network-ownership requirements for a LocalScript.
+local speed = 0
+local spin = 0
+local connection
+connection = RunService.Heartbeat:Connect(function(dt)
+    if not car.Parent then
+        connection:Disconnect()
+        return
+    end
+    dt = math.min(dt, 0.05)
+    local driving = seat.Occupant and seat.Occupant.Parent == player.Character
+    local throttle = driving and seat.ThrottleFloat or 0
+    local steer = driving and seat.SteerFloat or 0
+    speed = speed + throttle * 38 * dt
+    speed = speed * math.exp(-(throttle == 0 and 2.2 or 0.3) * dt)
+    speed = math.clamp(speed, -24, 90)
+    pose = pose * CFrame.Angles(0, -steer * speed * 0.018 * dt, 0)
+    local nextPose = pose * CFrame.new(0, 0, -speed * dt)
+    local hit = workspace:Raycast(nextPose.Position + Vector3.new(0, 8, 0),
+        Vector3.new(0, -25, 0), params)
+    if hit then
+        nextPose = nextPose + Vector3.new(0, hit.Position.Y + 1.15 - nextPose.Position.Y, 0)
+    end
+    pose = nextPose
+    for _, item in ipairs(pieces) do
+        item.part.CFrame = pose * item.offset
+    end
+    spin = spin - speed * dt / 1.125
+    for _, wheel in ipairs(wheels) do
+        local rotation = CFrame.Angles(0, wheel.front and -steer * 0.35 or 0, 0)
+            * CFrame.Angles(spin, 0, 0)
+        for _, item in ipairs(wheel.pieces) do
+            item.part.CFrame = pose * wheel.center * rotation * item.offset
+        end
+    end
+end)
+script.Destroying:Connect(function()
+    connection:Disconnect()
+    car:Destroy()
+end)
