@@ -65,7 +65,13 @@ RunService.Heartbeat:Connect(function()
 		return
 	end
 
-	if activeHumanoid.Health <= 0 or activeHumanoid:GetState() == Enum.HumanoidStateType.Dead then
+	local state = activeHumanoid:GetState()
+	if activeHumanoid.Health <= 0 or state == Enum.HumanoidStateType.Dead then
+		activeVelocity.Enabled = false
+		return
+	end
+
+	if state == Enum.HumanoidStateType.Jumping or state == Enum.HumanoidStateType.Freefall or activeHumanoid.FloorMaterial == Enum.Material.Air then
 		activeVelocity.Enabled = false
 		return
 	end
