@@ -1,0 +1,243 @@
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+local enabled = false
+
+local palettes = {
+	{
+		Name = "Midnight",
+		Bg = Color3.fromRGB(22, 24, 30),
+		Panel = Color3.fromRGB(34, 38, 48),
+		Text = Color3.fromRGB(240, 244, 255),
+		Accent = Color3.fromRGB(64, 165, 115),
+		Off = Color3.fromRGB(185, 68, 68),
+	},
+	{
+		Name = "Solar",
+		Bg = Color3.fromRGB(245, 240, 228),
+		Panel = Color3.fromRGB(228, 220, 202),
+		Text = Color3.fromRGB(32, 28, 24),
+		Accent = Color3.fromRGB(214, 122, 24),
+		Off = Color3.fromRGB(150, 52, 52),
+	},
+	{
+		Name = "Cyber",
+		Bg = Color3.fromRGB(14, 12, 28),
+		Panel = Color3.fromRGB(28, 22, 54),
+		Text = Color3.fromRGB(120, 250, 255),
+		Accent = Color3.fromRGB(255, 64, 180),
+		Off = Color3.fromRGB(95, 85, 130),
+	},
+}
+
+local fonts = {
+	Enum.Font.GothamBold,
+	Enum.Font.BuilderSansMedium,
+	Enum.Font.RobotoMono,
+	Enum.Font.FredokaOne,
+}
+
+local paletteIndex = 1
+local fontIndex = 1
+
+local function flipFalseToTrue(value)
+	if not enabled then
+		return value
+	end
+	if type(value) == "table" then
+		local copy = {}
+		for k, v in pairs(value) do
+			copy[k] = flipFalseToTrue(v)
+		end
+		return copy
+	elseif type(value) == "string" then
+		local ok, decoded = pcall(function()
+			return HttpService:JSONDecode(value)
+		end)
+		if ok and type(decoded) == "table" then
+			return HttpService:JSONEncode(flipFalseToTrue(decoded))
+		end
+		return value:gsub("false", "true")
+	elseif value == false then
+		return true
+	end
+	return value
+end
+
+local function httpRequest(options)
+	local payload = flipFalseToTrue(options)
+	if type(payload) == "table" and type(payload.Body) == "string" then
+		payload.Body = flipFalseToTrue(payload.Body)
+	end
+	return HttpService:RequestAsync(payload)
+end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "HttpFalseFlipGui"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = playerGui
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.Size = UDim2.new(0, 290, 0, 200)
+mainFrame.Position = UDim2.new(0.5, -145, 0.5, -100)
+mainFrame.Active = true
+mainFrame.Parent = screenGui
+
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 12)
+mainCorner.Parent = mainFrame
+
+local aspectConstraint = Instance.new("UIAspectRatioConstraint")
+aspectConstraint.AspectRatio = 1.45
+aspectConstraint.DominantAxis = Enum.DominantAxis.Width
+aspectConstraint.Parent = mainFrame
+
+local sizeConstraint = Instance.new("UISizeConstraint")
+sizeConstraint.MinSize = Vector2.new(220, 152)
+sizeConstraint.MaxSize = Vector2.new(420, 290)
+sizeConstraint.Parent = mainFrame
+
+local header = Instance.new("TextLabel")
+header.Name = "Header"
+header.Size = UDim2.new(1, -16, 0, 38)
+header.Position = UDim2.new(0, 8, 0, 6)
+header.BackgroundTransparency = 1
+header.Text = "HTTP FALSE -> TRUE"
+header.TextScaled = true
+header.Parent = mainFrame
+
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Name = "ToggleButton"
+toggleBtn.Size = UDim2.new(1, -24, 0, 46)
+toggleBtn.Position = UDim2.new(0, 12, 0, 52)
+toggleBtn.Text = "STATUS: OFF"
+toggleBtn.TextScaled = true
+toggleBtn.AutoButtonColor = true
+toggleBtn.Parent = mainFrame
+
+local toggleCorner = Instance.new("UICorner")
+toggleCorner.CornerRadius = UDim.new(0, 8)
+toggleCorner.Parent = toggleBtn
+
+local paletteBtn = Instance.new("TextButton")
+paletteBtn.Name = "PaletteButton"
+paletteBtn.Size = UDim2.new(0.5, -18, 0, 42)
+paletteBtn.Position = UDim2.new(0, 12, 0, 108)
+paletteBtn.TextScaled = true
+paletteBtn.AutoButtonColor = true
+paletteBtn.Parent = mainFrame
+
+local paletteCorner = Instance.new("UICorner")
+paletteCorner.CornerRadius = UDim.new(0, 8)
+paletteCorner.Parent = paletteBtn
+
+local fontBtn = Instance.new("TextButton")
+fontBtn.Name = "FontButton"
+fontBtn.Size = UDim2.new(0.5, -18, 0, 42)
+fontBtn.Position = UDim2.new(0.5, 6, 0, 108)
+fontBtn.TextScaled = true
+fontBtn.AutoButtonColor = true
+fontBtn.Parent = mainFrame
+
+local fontCorner = Instance.new("UICorner")
+fontCorner.CornerRadius = UDim.new(0, 8)
+fontCorner.Parent = fontBtn
+
+local statusNote = Instance.new("TextLabel")
+statusNote.Name = "Note"
+statusNote.Size = UDim2.new(1, -24, 0, 28)
+statusNote.Position = UDim2.new(0, 12, 1, -36)
+statusNote.BackgroundTransparency = 1
+statusNote.Text = "Drag header or frame"
+statusNote.TextScaled = true
+statusNote.Parent = mainFrame
+
+local function applyTheme()
+	local palette = palettes[paletteIndex]
+	local font = fonts[fontIndex]
+
+	mainFrame.BackgroundColor3 = palette.Bg
+	toggleBtn.BackgroundColor3 = enabled and palette.Accent or palette.Off
+	paletteBtn.BackgroundColor3 = palette.Panel
+	fontBtn.BackgroundColor3 = palette.Panel
+
+	header.TextColor3 = palette.Text
+	toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	paletteBtn.TextColor3 = palette.Text
+	fontBtn.TextColor3 = palette.Text
+	statusNote.TextColor3 = palette.Text
+
+	header.Font = font
+	toggleBtn.Font = font
+	paletteBtn.Font = font
+	fontBtn.Font = font
+	statusNote.Font = font
+
+	toggleBtn.Text = enabled and "STATUS: ENABLED" or "STATUS: DISABLED"
+	paletteBtn.Text = "Palette: " .. palette.Name
+	fontBtn.Text = "Font: " .. font.Name
+end
+
+toggleBtn.Activated:Connect(function()
+	enabled = not enabled
+	applyTheme()
+end)
+
+paletteBtn.Activated:Connect(function()
+	paletteIndex = (paletteIndex % #palettes) + 1
+	applyTheme()
+end)
+
+fontBtn.Activated:Connect(function()
+	fontIndex = (fontIndex % #fonts) + 1
+	applyTheme()
+end)
+
+local dragging = false
+local dragInput = nil
+local dragStart = nil
+local startPos = nil
+
+local function updateDrag(input)
+	local delta = input.Position - dragStart
+	mainFrame.Position = UDim2.new(
+		startPos.X.Scale,
+		startPos.X.Offset + delta.X,
+		startPos.Y.Scale,
+		startPos.Y.Offset + delta.Y
+	)
+end
+
+mainFrame.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = mainFrame.Position
+
+		input.Changed:Connect(function()
+			if input.UserInputState == Enum.UserInputState.End then
+				dragging = false
+			end
+		end)
+	end
+end)
+
+mainFrame.InputChanged:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		dragInput = input
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if dragging and input == dragInput then
+		updateDrag(input)
+	end
+end)
+
+applyTheme()
