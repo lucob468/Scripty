@@ -1,0 +1,90 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+
+local MIN_SPEED = 18
+local player = Players.LocalPlayer
+
+local activeCharacter
+local activeHumanoid
+local activeRoot
+local activeVelocity
+local activeAttachment
+
+local function clearConstraint()
+	if activeVelocity then
+		activeVelocity:Destroy()
+		activeVelocity = nil
+	end
+	if activeAttachment then
+		activeAttachment:Destroy()
+		activeAttachment = nil
+	end
+	activeCharacter = nil
+	activeHumanoid = nil
+	activeRoot = nil
+end
+
+local function setupCharacter(character)
+	clearConstraint()
+	activeCharacter = character
+
+	local humanoid = character:WaitForChild("Humanoid")
+	local rootPart = character:WaitForChild("HumanoidRootPart")
+
+	local attachment = Instance.new("Attachment")
+	attachment.Parent = rootPart
+
+	local velocity = Instance.new("LinearVelocity")
+	velocity.Attachment0 = attachment
+	velocity.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+	velocity.RelativeTo = Enum.ActuatorRelativeTo.World
+	velocity.ForceLimitMode = Enum.ForceLimitMode.Magnitude
+	velocity.MaxForce = math.huge
+	velocity.Enabled = false
+	velocity.VectorVelocity = Vector3.zero
+	velocity.Parent = rootPart
+
+	activeHumanoid = humanoid
+	activeRoot = rootPart
+	activeAttachment = attachment
+	activeVelocity = velocity
+end
+
+RunService.Heartbeat:Connect(function()
+	local character = player.Character
+	if not character then
+		clearConstraint()
+		return
+	end
+
+	if character ~= activeCharacter then
+		setupCharacter(character)
+	end
+
+	if not activeHumanoid or not activeRoot or not activeVelocity then
+		return
+	end
+
+	if activeHumanoid.Health <= 0 or activeHumanoid:GetState() == Enum.HumanoidStateType.Dead then
+		activeVelocity.Enabled = false
+		return
+	end
+
+	local moveDir = activeHumanoid.MoveDirection
+	local flatMove = Vector3.new(moveDir.X, 0, moveDir.Z)
+	if flatMove.Magnitude < 0.01 then
+		activeVelocity.Enabled = false
+		return
+	end
+
+	local currentVel = activeRoot.AssemblyLinearVelocity
+	local flatVel = Vector3.new(currentVel.X, 0, currentVel.Z)
+
+	if flatVel.Magnitude < MIN_SPEED then
+		local desiredDir = flatMove.Unit
+		activeVelocity.VectorVelocity = Vector3.new(desiredDir.X * MIN_SPEED, currentVel.Y, desiredDir.Z * MIN_SPEED)
+		activeVelocity.Enabled = true
+	else
+		activeVelocity.Enabled = false
+	end
+end)
