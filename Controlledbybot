@@ -1,11 +1,12 @@
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local PathfindingService = game:GetService("PathfindingService")
 
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
 
 -- ============================================================================
--- 1. PERSISTENT GUI (v1 ResetOnSpawn = false)
+-- 1. PERSISTENT GUI (ResetOnSpawn = false)
 -- ============================================================================
 local screenGui = Instance.new("ScreenGui")
 screenGui.Name = "ActiveESN_GUI"
@@ -24,12 +25,10 @@ toggleButton.TextSize = 14
 toggleButton.Text = "Active ESN: OFF"
 toggleButton.Parent = screenGui
 
-local corner = Instance.new("UICorner")
-corner.CornerRadius = UDim.new(0, 8)
-corner.Parent = toggleButton
+Instance.new("UICorner", toggleButton).CornerRadius = UDim.new(0, 8)
 
 local statusLabel = Instance.new("TextLabel")
-statusLabel.Size = UDim2.fromOffset(300, 22)
+statusLabel.Size = UDim2.fromOffset(360, 22)
 statusLabel.Position = UDim2.fromOffset(16, 66)
 statusLabel.BackgroundTransparency = 1
 statusLabel.TextColor3 = Color3.fromRGB(190, 200, 215)
@@ -55,11 +54,8 @@ local function randn()
 	return math.sqrt(-2 * math.log(u1)) * math.cos(2 * math.pi * u2)
 end
 
-local W_in = table.create(RES_DIM)
-local W_res = table.create(RES_DIM)
-local reservoir = table.create(RES_DIM)
-local W_lewm = table.create(OBS_DIM)
-local W_out = table.create(OBS_DIM)
+local W_in, W_res, reservoir = table.create(RES_DIM), table.create(RES_DIM), table.create(RES_DIM)
+local W_lewm, W_out = table.create(OBS_DIM), table.create(OBS_DIM)
 
 for i = 1, RES_DIM do
 	reservoir[i] = 0
@@ -84,7 +80,7 @@ end
 
 local predObs = table.create(OBS_DIM, 0)
 local lastError = 0
-local cachedAction = "wander"
+local cachedAction = "move_to_target"
 local prefixTTL = 0
 
 local function stepReservoir(obs, actionTag, dt)
@@ -122,7 +118,6 @@ local function stepReservoir(obs, actionTag, dt)
 			W_out[o][i] += (lr * 0.4) * (obs[o] - W_out[o][i] * h) * h
 		end
 	end
-
 	reservoir = nextRes
 
 	for o = 1, OBS_DIM do
@@ -136,30 +131,29 @@ local function stepReservoir(obs, actionTag, dt)
 end
 
 -- ============================================================================
--- 3. WORLD SENSING, RAYCASTS & STUCK RECOVERY
+-- 3. HYBRID CUSTOM A* + STRING-PULLING + TUNED PATHFINDING FALLBACK
 -- ============================================================================
-local enabled = false
-local character, humanoid, rootPart
-local currentTargetPrompt, currentTargetClick
-local decisionCooldown = 0
-local scanCooldown = 0
-local cachedPrompt, cachedClick, cachedDist = nil, nil, math.huge
-
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
 
-local lastCheckPos
-local stuckTimer = 0
-local unstuckUntil = 0
-local unstuckSide = 1
+local character, humanoid, rootPart
+local navGen = 0
+local currentRoute = {}
+local routeIndex = 1
+local routeGoal = nil
+local lastRouteCompute = 0
+local computingRoute = false
+local navMode = "none"
 
 local function bindCharacter(char)
+	navGen += 1
 	character = char
 	humanoid = char:WaitForChild("Humanoid", 10)
 	rootPart = char:WaitForChild("HumanoidRootPart", 10)
 	rayParams.FilterDescendantsInstances = { char }
-	lastCheckPos = rootPart and rootPart.Position or nil
-	stuckTimer = 0
+	table.clear(currentRoute)
+	routeIndex = 1
+	routeGoal = nil
 end
 
 if player.Character then
@@ -167,41 +161,243 @@ if player.Character then
 end
 player.CharacterAdded:Connect(bindCharacter)
 
-local function senseObstacles()
-	if not rootPart then return false, false, false end
-	local origin = rootPart.Position + Vector3.new(0, 0.5, 0)
-	local forward = rootPart.CFrame.LookVector
-	local flatForward = Vector3.new(forward.X, 0, forward.Z)
-	if flatForward.Magnitude < 0.01 then
-		flatForward = Vector3.zAxis
-	else
-		flatForward = flatForward.Unit
+local function hasLineOfSight(a, b)
+	local offset = Vector3.new(0, 1.2, 0)
+	local dir = b - a
+	local dist = dir.Magnitude
+	if dist < 0.25 then return true end
+	local hit = workspace:Raycast(a + offset, dir.Unit * dist, rayParams)
+	return hit == nil
+end
+
+local function snapToFloor(pos)
+	local hit = workspace:Raycast(pos + Vector3.new(0, 6, 0), Vector3.new(0, -14, 0), rayParams)
+	if hit then
+		return hit.Position + Vector3.new(0, 2.2, 0), true
+	end
+	return pos, false
+end
+
+local function smoothRoute(points, goal)
+	if #points == 0 then
+		return { goal }
+	end
+	local pruned = { points[1] }
+	local anchor = points[1]
+	for i = 2, #points do
+		if not hasLineOfSight(anchor, points[i]) then
+			table.insert(pruned, points[i - 1])
+			anchor = points[i - 1]
+		end
+	end
+	local last = pruned[#pruned]
+	if (last - goal).Magnitude > 1.5 then
+		table.insert(pruned, goal)
+	end
+	return pruned
+end
+
+-- Bounded local A* on a 4-stud ground grid for complex local obstacles
+local function computeLocalAStar(startPos, goalPos)
+	local CELL = 4
+	local MAX_NODES = 240
+	local sx = math.round(startPos.X / CELL)
+	local sz = math.round(startPos.Z / CELL)
+	local gx = math.round(goalPos.X / CELL)
+	local gz = math.round(goalPos.Z / CELL)
+
+	local function key(x, z)
+		return x * 100003 + z
 	end
 
-	local right = Vector3.new(-flatForward.Z, 0, flatForward.X)
-	local left = -right
+	local open = { { x = sx, z = sz, g = 0, h = math.abs(gx - sx) + math.abs(gz - sz), y = startPos.Y } }
+	local cameFrom = {}
+	local gScore = { [key(sx, sz)] = 0 }
+	local closed = {}
+	local bestNode = open[1]
+	local expanded = 0
 
-	local hitFront = workspace:Raycast(origin, flatForward * 6, rayParams) ~= nil
-	local hitLeft = workspace:Raycast(origin, (flatForward * 0.7 + left * 0.7).Unit * 6, rayParams) ~= nil
-	local hitRight = workspace:Raycast(origin, (flatForward * 0.7 + right * 0.7).Unit * 6, rayParams) ~= nil
-	return hitFront, hitLeft, hitRight
+	local dirs = {
+		{ 1, 0, 1 }, { -1, 0, 1 }, { 0, 1, 1 }, { 0, -1, 1 },
+		{ 1, 1, 1.414 }, { 1, -1, 1.414 }, { -1, 1, 1.414 }, { -1, -1, 1.414 },
+	}
+
+	while #open > 0 and expanded < MAX_NODES do
+		table.sort(open, function(a, b)
+			return (a.g + a.h) < (b.g + b.h)
+		end)
+		local cur = table.remove(open, 1)
+		local ck = key(cur.x, cur.z)
+		if closed[ck] then continue end
+		closed[ck] = true
+		expanded += 1
+
+		if cur.h < bestNode.h then
+			bestNode = cur
+		end
+		if cur.x == gx and cur.z == gz then
+			bestNode = cur
+			break
+		end
+
+		for _, d in ipairs(dirs) do
+			local nx, nz = cur.x + d[1], cur.z + d[2]
+			local nk = key(nx, nz)
+			if closed[nk] then continue end
+
+			local candidate = Vector3.new(nx * CELL, cur.y, nz * CELL)
+			local floorPos, ok = snapToFloor(candidate)
+			if not ok then continue end
+			if math.abs(floorPos.Y - cur.y) > 6.5 then continue end
+			if not hasLineOfSight(Vector3.new(cur.x * CELL, cur.y, cur.z * CELL), floorPos) then continue end
+
+			local ng = cur.g + d[3]
+			if ng < (gScore[nk] or math.huge) then
+				gScore[nk] = ng
+				cameFrom[nk] = { k = ck, pos = floorPos, x = nx, z = nz, y = floorPos.Y }
+				local nh = math.abs(gx - nx) + math.abs(gz - nz)
+				table.insert(open, { x = nx, z = nz, g = ng, h = nh, y = floorPos.Y })
+			end
+		end
+	end
+
+	local raw = {}
+	local traceKey = key(bestNode.x, bestNode.z)
+	while cameFrom[traceKey] do
+		local entry = cameFrom[traceKey]
+		table.insert(raw, 1, entry.pos)
+		traceKey = entry.k
+	end
+	if #raw == 0 then
+		return nil
+	end
+	return smoothRoute(raw, goalPos)
+end
+
+local function requestRoute(goalPos)
+	if computingRoute or not rootPart then return end
+	local now = os.clock()
+	if routeGoal and (routeGoal - goalPos).Magnitude < 3.5 and (now - lastRouteCompute) < 1.2 and #currentRoute >= routeIndex then
+		return
+	end
+	if (now - lastRouteCompute) < 0.45 then return end
+
+	computingRoute = true
+	lastRouteCompute = now
+	local gen = navGen
+	local startPos = rootPart.Position
+
+	task.spawn(function()
+		local dist = (goalPos - startPos).Magnitude
+		local route = nil
+		local mode = "astar"
+
+		if dist <= 72 then
+			route = computeLocalAStar(startPos, goalPos)
+		end
+
+		if not route then
+			mode = "navmesh"
+			local radius = math.max(2, math.ceil(rootPart.Size.X * 0.5 + 0.25)) --
+			local height = math.max(5, math.ceil(humanoid and humanoid.HipHeight * 2 + 2 or 5)) --
+			local path = PathfindingService:CreatePath({
+				AgentRadius = radius,
+				AgentHeight = height,
+				AgentCanJump = true,
+				AgentCanClimb = true,
+				WaypointSpacing = 5,
+			}) --
+
+			local ok = pcall(function()
+				path:ComputeAsync(startPos, goalPos)
+			end)
+
+			if ok and (path.Status == Enum.PathStatus.Success or path.Status == Enum.PathStatus.ClosestNoPath) then
+				local pts = {}
+				for _, wp in ipairs(path:GetWaypoints()) do
+					table.insert(pts, wp.Position)
+				end
+				route = smoothRoute(pts, goalPos)
+			end
+			path:Destroy() --
+		end
+
+		if gen == navGen and route and #route > 0 then
+			currentRoute = route
+			routeIndex = 1
+			routeGoal = goalPos
+			navMode = mode
+		end
+		computingRoute = false
+	end)
+end
+
+local function stepRouteSteering()
+	if not humanoid or not rootPart or #currentRoute == 0 then return false end
+
+	while routeIndex < #currentRoute do
+		local wp = currentRoute[routeIndex]
+		local horiz = Vector3.new(wp.X - rootPart.Position.X, 0, wp.Z - rootPart.Position.Z).Magnitude
+		if horiz < 2.2 then
+			routeIndex += 1
+		else
+			break
+		end
+	end
+
+	local targetWp = currentRoute[routeIndex]
+	if not targetWp then return false end
+
+	-- Lookahead blend for smoother corners in complex structures
+	local steerPos = targetWp
+	if routeIndex < #currentRoute and hasLineOfSight(rootPart.Position, currentRoute[routeIndex + 1]) then
+		steerPos = currentRoute[routeIndex + 1]
+	end
+
+	if targetWp.Y - rootPart.Position.Y > 2.4 then
+		humanoid.Jump = true
+	end
+
+	local finalDist = (currentRoute[#currentRoute] - rootPart.Position).Magnitude
+	if finalDist <= 1.25 then
+		humanoid:MoveTo(currentRoute[#currentRoute]) --
+		table.clear(currentRoute)
+		return false
+	end
+
+	humanoid:MoveTo(steerPos)
+	return true
+end
+
+-- ============================================================================
+-- 4. WORLD SENSING, TOOLS & ACTIVE INFERENCE LOOP
+-- ============================================================================
+local enabled = false
+local decisionCooldown = 0
+local scanCooldown = 0
+local cachedPrompt, cachedClick, cachedDist = nil, nil, math.huge
+local currentTargetPrompt, currentTargetClick
+local lastCheckPos, stuckTimer = nil, 0
+
+local function senseFrontHit()
+	if not rootPart then return false end
+	local f = rootPart.CFrame.LookVector
+	local flat = Vector3.new(f.X, 0, f.Z)
+	if flat.Magnitude < 0.01 then return false end
+	return workspace:Raycast(rootPart.Position + Vector3.new(0, 0.5, 0), flat.Unit * 5.5, rayParams) ~= nil
 end
 
 local function getTools()
 	local tools = {}
-	local backpack = player:FindFirstChildOfClass("Backpack")
-	if backpack then
-		for _, item in ipairs(backpack:GetChildren()) do
-			if item:IsA("Tool") then
-				table.insert(tools, item)
-			end
+	local bp = player:FindFirstChildOfClass("Backpack")
+	if bp then
+		for _, t in ipairs(bp:GetChildren()) do
+			if t:IsA("Tool") then table.insert(tools, t) end
 		end
 	end
 	if character then
-		for _, item in ipairs(character:GetChildren()) do
-			if item:IsA("Tool") then
-				table.insert(tools, item)
-			end
+		for _, t in ipairs(character:GetChildren()) do
+			if t:IsA("Tool") then table.insert(tools, t) end
 		end
 	end
 	return tools
@@ -209,10 +405,8 @@ end
 
 local function getEquippedTool()
 	if not character then return nil end
-	for _, item in ipairs(character:GetChildren()) do
-		if item:IsA("Tool") then
-			return item
-		end
+	for _, t in ipairs(character:GetChildren()) do
+		if t:IsA("Tool") then return t end
 	end
 	return nil
 end
@@ -222,162 +416,64 @@ local function findNearestInteractable(dt)
 	if scanCooldown > 0 then
 		return cachedPrompt, cachedClick, cachedDist
 	end
-	scanCooldown = 1.0
-
+	scanCooldown = 1.25
 	if not rootPart then
 		cachedPrompt, cachedClick, cachedDist = nil, nil, math.huge
 		return nil, nil, math.huge
 	end
 
-	local bestPrompt, bestClick
-	local bestDist = 45
+	local bestPrompt, bestClick, bestDist = nil, nil, 45
 	for _, desc in ipairs(workspace:GetDescendants()) do
 		if desc:IsA("ProximityPrompt") and desc.Enabled then
-			local parent = desc.Parent
-			local pos = parent and (parent:IsA("BasePart") and parent.Position or (parent:IsA("Attachment") and parent.WorldPosition))
+			local p = desc.Parent
+			local pos = p and (p:IsA("BasePart") and p.Position or (p:IsA("Attachment") and p.WorldPosition))
 			if pos then
 				local d = (pos - rootPart.Position).Magnitude
-				if d < bestDist then
-					bestDist = d
-					bestPrompt = desc
-					bestClick = nil
-				end
+				if d < bestDist then bestDist = d; bestPrompt = desc; bestClick = nil end
 			end
 		elseif desc:IsA("ClickDetector") then
-			local parent = desc.Parent
-			if parent and parent:IsA("BasePart") then
-				local d = (parent.Position - rootPart.Position).Magnitude
-				if d < bestDist then
-					bestDist = d
-					bestClick = desc
-					bestPrompt = nil
-				end
+			local p = desc.Parent
+			if p and p:IsA("BasePart") then
+				local d = (p.Position - rootPart.Position).Magnitude
+				if d < bestDist then bestDist = d; bestClick = desc; bestPrompt = nil end
 			end
 		end
 	end
-
 	cachedPrompt, cachedClick, cachedDist = bestPrompt, bestClick, bestDist
 	return bestPrompt, bestClick, bestDist
 end
 
-local function buildObs(dist, hasTool, toolsCount, hitFront)
-	local vel = rootPart and rootPart.AssemblyLinearVelocity or Vector3.zero
-	local hpRatio = (humanoid and humanoid.MaxHealth > 0) and (humanoid.Health / humanoid.MaxHealth) or 0
-	return {
-		math.clamp(vel.X / 24, -1, 1),
-		math.clamp(vel.Z / 24, -1, 1),
-		math.clamp(vel.Y / 50, -1, 1),
-		hpRatio,
-		math.clamp(1 - (dist / 45), 0, 1),
-		hasTool and 1 or 0,
-		math.clamp(toolsCount / 5, 0, 1),
-		hitFront and 1 or 0,
-	}
-end
+local ACTIONS = { "move_to_target", "wander", "jump", "equip_tool", "unequip_tool", "use_tool", "interact" }
 
-local ACTIONS = {
-	"move_to_target",
-	"wander",
-	"jump",
-	"equip_tool",
-	"unequip_tool",
-	"use_tool",
-	"interact",
-}
-
-local function selectActiveInferenceAction(obs, tools, equipped, dist, hitFront)
-	local bestAction = "wander"
-	local bestScore = -math.huge
-
+local function selectAction(obs, tools, equipped, dist, hitFront)
+	local bestAction, bestScore = "move_to_target", -math.huge
 	for idx, action in ipairs(ACTIONS) do
 		local pragmatic = 0
 		if action == "move_to_target" and (currentTargetPrompt or currentTargetClick) then
-			pragmatic = (dist > 6) and (hitFront and 0.6 or 1.5) or 0.2
+			pragmatic = (dist > 6) and 1.7 or 0.2
 		elseif action == "interact" and (currentTargetPrompt or currentTargetClick) and dist <= 10 then
-			pragmatic = 2.2
+			pragmatic = 2.3
 		elseif action == "equip_tool" and not equipped and #tools > 0 then
-			pragmatic = (currentTargetPrompt or currentTargetClick) and 0.3 or 0.9
-		elseif action == "unequip_tool" and equipped then
-			pragmatic = (dist <= 8 and (currentTargetPrompt or currentTargetClick)) and 1.1 or -0.2
+			pragmatic = 0.7
+		elseif action == "unequip_tool" and equipped and dist <= 8 and (currentTargetPrompt or currentTargetClick) then
+			pragmatic = 1.1
 		elseif action == "use_tool" and equipped then
-			pragmatic = 0.85
-		elseif action == "jump" and obs[3] < 0.05 then
-			pragmatic = hitFront and 1.4 or 0.45
+			pragmatic = 0.9
+		elseif action == "jump" and hitFront and obs[3] < 0.05 then
+			pragmatic = 1.5
 		elseif action == "wander" then
-			pragmatic = hitFront and 0.9 or 0.4
+			pragmatic = (not currentTargetPrompt and not currentTargetClick) and 1.1 or 0.2
 		end
-
-		local epistemic = lastError * (0.6 + 0.1 * idx) + (W_out[(idx % OBS_DIM) + 1][1] * 0.2)
-		local score = pragmatic + epistemic + rng:NextNumber(-0.12, 0.12)
+		local epistemic = lastError * (0.5 + 0.08 * idx) + (W_out[(idx % OBS_DIM) + 1][1] * 0.15)
+		local score = pragmatic + epistemic + rng:NextNumber(-0.1, 0.1)
 		if score > bestScore then
 			bestScore = score
 			bestAction = action
 		end
 	end
-
 	return bestAction
 end
 
-local function executeAction(action, tools, equipped, hitFront, hitLeft, hitRight)
-	if not humanoid or not rootPart then return end
-
-	local now = os.clock()
-	if now < unstuckUntil then
-		local right = rootPart.CFrame.RightVector * unstuckSide
-		humanoid:MoveTo(rootPart.Position + right * 12)
-		humanoid.Jump = true
-		return
-	end
-
-	if action == "move_to_target" then
-		local targetObj = currentTargetPrompt or currentTargetClick
-		local parent = targetObj and targetObj.Parent
-		local pos = parent and (parent:IsA("BasePart") and parent.Position or (parent:IsA("Attachment") and parent.WorldPosition))
-		if pos then
-			if hitFront then
-				local steer = (hitLeft and not hitRight) and rootPart.CFrame.RightVector or -rootPart.CFrame.RightVector
-				humanoid:MoveTo(rootPart.Position + steer * 10)
-				humanoid.Jump = true
-			else
-				humanoid:MoveTo(pos)
-			end
-		end
-	elseif action == "wander" then
-		local dir = rootPart.CFrame.LookVector
-		if hitFront then
-			local sign = (hitLeft and not hitRight) and 1 or -1
-			dir = (rootPart.CFrame.RightVector * sign + dir * 0.3).Unit
-			humanoid.Jump = true
-		else
-			local angle = rng:NextNumber(-0.7, 0.7)
-			dir = (CFrame.Angles(0, angle, 0) * dir).Unit
-		end
-		humanoid:MoveTo(rootPart.Position + dir * 18)
-	elseif action == "jump" then
-		humanoid.Jump = true
-	elseif action == "equip_tool" and #tools > 0 and not equipped then
-		humanoid:EquipTool(tools[1])
-	elseif action == "unequip_tool" and equipped then
-		humanoid:UnequipTools()
-	elseif action == "use_tool" and equipped then
-		equipped:Activate()
-	elseif action == "interact" then
-		if currentTargetPrompt then
-			currentTargetPrompt:InputHoldBegin()
-			task.delay(0.15, function()
-				if currentTargetPrompt then
-					currentTargetPrompt:InputHoldEnd()
-				end
-			end)
-		elseif currentTargetClick and fireclickdetector then
-			pcall(fireclickdetector, currentTargetClick)
-		end
-	end
-end
-
--- ============================================================================
--- 4. TOGGLE & CONTROL LOOP
--- ============================================================================
 toggleButton.MouseButton1Click:Connect(function()
 	enabled = not enabled
 	if enabled then
@@ -388,6 +484,7 @@ toggleButton.MouseButton1Click:Connect(function()
 	else
 		toggleButton.Text = "Active ESN: OFF"
 		toggleButton.BackgroundColor3 = Color3.fromRGB(30, 34, 42)
+		table.clear(currentRoute)
 		if humanoid and rootPart then
 			humanoid:MoveTo(rootPart.Position)
 		end
@@ -398,14 +495,15 @@ end)
 RunService.Heartbeat:Connect(function(dt)
 	if not enabled or not humanoid or not rootPart then return end
 
+	-- Stuck detector: force a fresh route + jump instead of grinding walls
 	if lastCheckPos then
-		local moved = (rootPart.Position - lastCheckPos).Magnitude
-		if moved < 1.2 and humanoid.MoveDirection.Magnitude > 0.2 then
+		if (rootPart.Position - lastCheckPos).Magnitude < 1.2 and humanoid.MoveDirection.Magnitude > 0.2 then
 			stuckTimer += dt
-			if stuckTimer >= 1.2 then
+			if stuckTimer >= 1.1 then
 				stuckTimer = 0
-				unstuckUntil = os.clock() + 0.9
-				unstuckSide = (rng:NextNumber() < 0.5) and 1 or -1
+				humanoid.Jump = true
+				lastRouteCompute = 0
+				table.clear(currentRoute)
 			end
 		else
 			stuckTimer = math.max(0, stuckTimer - dt * 2)
@@ -415,6 +513,8 @@ RunService.Heartbeat:Connect(function(dt)
 		lastCheckPos = rootPart.Position
 	end
 
+	stepRouteSteering()
+
 	decisionCooldown -= dt
 	if decisionCooldown > 0 then return end
 	decisionCooldown = 0.25
@@ -422,22 +522,57 @@ RunService.Heartbeat:Connect(function(dt)
 	local tools = getTools()
 	local equipped = getEquippedTool()
 	local prompt, click, dist = findNearestInteractable(decisionCooldown + dt)
-	currentTargetPrompt = prompt
-	currentTargetClick = click
+	currentTargetPrompt, currentTargetClick = prompt, click
 
-	local hitFront, hitLeft, hitRight = senseObstacles()
-	local obs = buildObs(dist, equipped ~= nil, #tools, hitFront)
+	local hitFront = senseFrontHit()
+	local vel = rootPart.AssemblyLinearVelocity
+	local hpRatio = humanoid.MaxHealth > 0 and (humanoid.Health / humanoid.MaxHealth) or 0
+	local obs = {
+		math.clamp(vel.X / 24, -1, 1),
+		math.clamp(vel.Z / 24, -1, 1),
+		math.clamp(vel.Y / 50, -1, 1),
+		hpRatio,
+		math.clamp(1 - (dist / 45), 0, 1),
+		equipped and 1 or 0,
+		math.clamp(#tools / 5, 0, 1),
+		hitFront and 1 or 0,
+	}
 
 	prefixTTL -= decisionCooldown
 	if prefixTTL <= 0 or lastError > 0.45 then
-		cachedAction = selectActiveInferenceAction(obs, tools, equipped, dist, hitFront)
+		cachedAction = selectAction(obs, tools, equipped, dist, hitFront)
 		prefixTTL = 0.5
 	end
 
-	executeAction(cachedAction, tools, equipped, hitFront, hitLeft, hitRight)
+	if cachedAction == "move_to_target" then
+		local obj = currentTargetPrompt or currentTargetClick
+		local parent = obj and obj.Parent
+		local pos = parent and (parent:IsA("BasePart") and parent.Position or (parent:IsA("Attachment") and parent.WorldPosition))
+		if pos then requestRoute(pos) end
+	elseif cachedAction == "wander" then
+		local wanderGoal = rootPart.Position + Vector3.new(rng:NextNumber(-36, 36), 0, rng:NextNumber(-36, 36))
+		requestRoute(wanderGoal)
+	elseif cachedAction == "jump" then
+		humanoid.Jump = true
+	elseif cachedAction == "equip_tool" and #tools > 0 and not equipped then
+		humanoid:EquipTool(tools[1])
+	elseif cachedAction == "unequip_tool" and equipped then
+		humanoid:UnequipTools()
+	elseif cachedAction == "use_tool" and equipped then
+		equipped:Activate()
+	elseif cachedAction == "interact" then
+		if currentTargetPrompt then
+			currentTargetPrompt:InputHoldBegin()
+			task.delay(0.15, function()
+				if currentTargetPrompt then currentTargetPrompt:InputHoldEnd() end
+			end)
+		elseif currentTargetClick and typeof(fireclickdetector) == "function" then
+			pcall(fireclickdetector, currentTargetClick)
+		end
+	end
 
 	local actionTag = table.find(ACTIONS, cachedAction) or 0
 	stepReservoir(obs, actionTag / #ACTIONS, dt)
 
-	statusLabel.Text = string.format("Act:%s | Err:%.2f | Ray:%s", cachedAction, lastError, hitFront and "HIT" or "CLR")
+	statusLabel.Text = string.format("Nav:%s | Act:%s | Err:%.2f", navMode, cachedAction, lastError)
 end)
