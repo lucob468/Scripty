@@ -1,0 +1,388 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "FeedforwardActiveESN_GUI"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = playerGui
+
+local toggleButton = Instance.new("TextButton")
+toggleButton.Name = "EnableButton"
+toggleButton.Size = UDim2.fromOffset(196, 44)
+toggleButton.Position = UDim2.fromOffset(16, 16)
+toggleButton.BackgroundColor3 = Color3.fromRGB(30, 34, 42)
+toggleButton.TextColor3 = Color3.fromRGB(240, 244, 248)
+toggleButton.Font = Enum.Font.GothamBold
+toggleButton.TextSize = 14
+toggleButton.Text = "Feedforward ESN: OFF"
+toggleButton.Parent = screenGui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 8)
+corner.Parent = toggleButton
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.fromOffset(320, 22)
+statusLabel.Position = UDim2.fromOffset(16, 66)
+statusLabel.BackgroundTransparency = 1
+statusLabel.TextColor3 = Color3.fromRGB(190, 200, 215)
+statusLabel.Font = Enum.Font.Code
+statusLabel.TextSize = 12
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.Text = "State: Idle"
+statusLabel.Parent = screenGui
+
+local rng = Random.new(1337)
+
+local BASE_DIM = 10
+local STACK_DIM = BASE_DIM * 2
+local HIDDEN_DIM = 64
+local LEAK_BLEND = 0.45
+
+local function randn()
+	local u1 = math.max(rng:NextNumber(), 1e-6)
+	local u2 = rng:NextNumber()
+	return math.sqrt(-2 * math.log(u1)) * math.cos(2 * math.pi * u2)
+end
+
+local W_in = table.create(HIDDEN_DIM)
+local W_lewm = table.create(BASE_DIM)
+local W_value = table.create(HIDDEN_DIM)
+
+for i = 1, HIDDEN_DIM do
+	W_in[i] = table.create(STACK_DIM)
+	for j = 1, STACK_DIM do
+		W_in[i][j] = randn() * 0.4
+	end
+	W_value[i] = 0
+end
+
+for o = 1, BASE_DIM do
+	W_lewm[o] = table.create(HIDDEN_DIM)
+	for i = 1, HIDDEN_DIM do
+		W_lewm[o][i] = randn() * 0.04
+	end
+end
+
+local lastBaseObs = table.create(BASE_DIM, 0)
+local predNextObs = table.create(BASE_DIM, 0)
+local hiddenState = table.create(HIDDEN_DIM, 0)
+local lastError = 0
+local lastHealth = 100
+
+local function feedforwardStep(baseObs, actionNorm, dt)
+	local stacked = table.create(STACK_DIM + 1)
+	for i = 1, BASE_DIM do
+		stacked[i] = baseObs[i]
+		stacked[BASE_DIM + i] = lastBaseObs[i]
+	end
+	stacked[STACK_DIM + 1] = actionNorm
+
+	local lr = math.clamp(0.025 + lastError * 0.18, 0.01, 0.25) * math.clamp(dt * 60, 0.25, 2.0)
+
+	local errSq = 0
+	for o = 1, BASE_DIM do
+		local err = baseObs[o] - predNextObs[o]
+		errSq += err * err
+		local row = W_lewm[o]
+		for i = 1, HIDDEN_DIM do
+			row[i] += lr * err * hiddenState[i]
+		end
+	end
+	lastError = math.sqrt(errSq / BASE_DIM)
+
+	local rewardSignal = (baseObs[4] - lastBaseObs[4]) * 2.0 + (baseObs[9] > 0.5 and 0.15 or 0)
+	for i = 1, HIDDEN_DIM do
+		local sum = 0
+		local row = W_in[i]
+		for j = 1, STACK_DIM do
+			sum += row[j] * stacked[j]
+		end
+		sum += row[STACK_DIM] * actionNorm * 0.35
+
+		local h = math.tanh(sum)
+		hiddenState[i] = (1 - LEAK_BLEND) * hiddenState[i] + LEAK_BLEND * h
+		W_value[i] += (lr * 0.5) * (rewardSignal - W_value[i] * hiddenState[i]) * hiddenState[i]
+	end
+
+	for o = 1, BASE_DIM do
+		local p = 0
+		local row = W_lewm[o]
+		for i = 1, HIDDEN_DIM do
+			p += row[i] * hiddenState[i]
+		end
+		predNextObs[o] = math.clamp(p, -2, 2)
+	end
+
+	lastBaseObs = baseObs
+end
+
+local enabled = false
+local charGeneration = 0
+local character, humanoid, rootPart
+local lastEquipTime = 0
+local lastInteractTime = 0
+local decisionTimer = 0
+
+local function bindCharacter(char)
+	charGeneration += 1
+	local gen = charGeneration
+	character = char
+	humanoid = char:WaitForChild("Humanoid", 10)
+	rootPart = char:WaitForChild("HumanoidRootPart", 10)
+	if humanoid and gen == charGeneration then
+		lastHealth = humanoid.Health
+	end
+end
+
+if player.Character then
+	bindCharacter(player.Character)
+end
+player.CharacterAdded:Connect(bindCharacter)
+
+local function getTools()
+	local tools = {}
+	local backpack = player:FindFirstChildOfClass("Backpack")
+	if backpack then
+		for _, item in ipairs(backpack:GetChildren()) do
+			if item:IsA("Tool") then
+				table.insert(tools, item)
+			end
+		end
+	end
+	if character then
+		for _, item in ipairs(character:GetChildren()) do
+			if item:IsA("Tool") then
+				table.insert(tools, item)
+			end
+		end
+	end
+	return tools
+end
+
+local function getEquippedTool()
+	if not character then return nil end
+	for _, item in ipairs(character:GetChildren()) do
+		if item:IsA("Tool") then
+			return item
+		end
+	end
+	return nil
+end
+
+local function findNearestEnemy()
+	if not rootPart then return nil, math.huge end
+	local bestRoot, bestDist = nil, 70
+	for _, other in ipairs(Players:GetPlayers()) do
+		if other ~= player and other.Character then
+			local oHum = other.Character:FindFirstChildOfClass("Humanoid")
+			local oRoot = other.Character:FindFirstChild("HumanoidRootPart")
+			if oHum and oRoot and oHum.Health > 0 then
+				local d = (oRoot.Position - rootPart.Position).Magnitude
+				if d < bestDist then
+					bestDist = d
+					bestRoot = oRoot
+				end
+			end
+		end
+	end
+	return bestRoot, bestDist
+end
+
+local function findNearestInteractable()
+	if not rootPart then return nil, nil, math.huge end
+	local bestPrompt, bestClick, bestDist = nil, nil, 40
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") and desc.Enabled then
+			local parent = desc.Parent
+			local pos = parent and (parent:IsA("BasePart") and parent.Position or (parent:IsA("Attachment") and parent.WorldPosition))
+			if pos then
+				local d = (pos - rootPart.Position).Magnitude
+				if d < bestDist then
+					bestDist = d
+					bestPrompt = desc
+					bestClick = nil
+				end
+			end
+		elseif desc:IsA("ClickDetector") then
+			local parent = desc.Parent
+			if parent and parent:IsA("BasePart") then
+				local d = (parent.Position - rootPart.Position).Magnitude
+				if d < bestDist then
+					bestDist = d
+					bestClick = desc
+					bestPrompt = nil
+				end
+			end
+		end
+	end
+	return bestPrompt, bestClick, bestDist
+end
+
+local function buildBaseObs(enemyDist, objDist, hasTool, toolsCount)
+	local vel = rootPart and rootPart.AssemblyLinearVelocity or Vector3.zero
+	local hpRatio = (humanoid and humanoid.MaxHealth > 0) and (humanoid.Health / humanoid.MaxHealth) or 0
+	local dmgTaken = 0
+	if humanoid then
+		dmgTaken = math.max(0, lastHealth - humanoid.Health)
+		lastHealth = humanoid.Health
+	end
+
+	return {
+		math.clamp(vel.X / 24, -1, 1),
+		math.clamp(vel.Z / 24, -1, 1),
+		math.clamp(vel.Y / 50, -1, 1),
+		hpRatio,
+		math.clamp(1 - (enemyDist / 70), 0, 1),
+		math.clamp(1 - (objDist / 40), 0, 1),
+		hasTool and 1 or 0,
+		math.clamp(toolsCount / 5, 0, 1),
+		math.clamp(dmgTaken / 25, 0, 1),
+		math.clamp(lastError, 0, 1),
+	}
+end
+
+local ACTIONS = {
+	"pursue",
+	"strafe",
+	"backpedal",
+	"move_interact",
+	"jump",
+	"equip_tool",
+	"unequip_tool",
+	"use_tool",
+	"interact",
+}
+
+local function scoreActions(obs, tools, equipped, enemyRoot, enemyDist, prompt, click, objDist)
+	local bestAction = "strafe"
+	local bestScore = -math.huge
+
+	local valueBias = 0
+	for i = 1, math.min(HIDDEN_DIM, 16) do
+		valueBias += W_value[i] * hiddenState[i]
+	end
+
+	for idx, action in ipairs(ACTIONS) do
+		local pragmatic = 0
+		if action == "pursue" and enemyRoot then
+			pragmatic = (enemyDist > 10) and 1.6 or 0.3
+		elseif action == "strafe" and enemyRoot then
+			pragmatic = (enemyDist <= 28) and 1.35 or 0.25
+		elseif action == "backpedal" and enemyRoot then
+			pragmatic = (enemyDist < 8 and obs[4] < 0.5) and 1.7 or -0.4
+		elseif action == "move_interact" and (prompt or click) then
+			pragmatic = (objDist > 6) and 1.1 or 0.1
+		elseif action == "interact" and (prompt or click) and objDist <= 10 then
+			pragmatic = 2.0
+		elseif action == "equip_tool" and not equipped and #tools > 0 then
+			pragmatic = enemyRoot and 1.5 or 0.4
+		elseif action == "unequip_tool" and equipped then
+			pragmatic = (not enemyRoot and (prompt or click) and objDist <= 8) and 1.2 or -0.6
+		elseif action == "use_tool" and equipped then
+			pragmatic = enemyRoot and (enemyDist <= 30 and 1.8 or 0.4) or 0.2
+		elseif action == "jump" and obs[3] < 0.05 then
+			pragmatic = enemyRoot and 0.85 or 0.35
+		end
+
+		local epistemic = lastError * (0.5 + 0.06 * idx) + valueBias * 0.1
+		local score = pragmatic + epistemic + rng:NextNumber(-0.12, 0.12)
+		if score > bestScore then
+			bestScore = score
+			bestAction = action
+		end
+	end
+
+	return bestAction
+end
+
+local function executeAction(action, tools, equipped, enemyRoot, prompt, click)
+	if not humanoid or not rootPart then return end
+	local now = os.clock()
+
+	if action == "pursue" and enemyRoot then
+		humanoid:MoveTo(enemyRoot.Position)
+	elseif action == "strafe" and enemyRoot then
+		local toEnemy = (enemyRoot.Position - rootPart.Position)
+		local right = Vector3.new(-toEnemy.Z, 0, toEnemy.X)
+		if right.Magnitude > 0.01 then
+			local dir = (rng:NextNumber() < 0.5) and 1 or -1
+			humanoid:MoveTo(rootPart.Position + right.Unit * 10 * dir)
+		end
+	elseif action == "backpedal" and enemyRoot then
+		local away = (rootPart.Position - enemyRoot.Position)
+		if away.Magnitude > 0.01 then
+			humanoid:MoveTo(rootPart.Position + away.Unit * 12)
+		end
+	elseif action == "move_interact" then
+		local target = prompt or click
+		local parent = target and target.Parent
+		local pos = parent and (parent:IsA("BasePart") and parent.Position or (parent:IsA("Attachment") and parent.WorldPosition))
+		if pos then
+			humanoid:MoveTo(pos)
+		end
+	elseif action == "jump" then
+		humanoid.Jump = true
+	elseif action == "equip_tool" and #tools > 0 and not equipped and (now - lastEquipTime) > 0.6 then
+		lastEquipTime = now
+		humanoid:EquipTool(tools[1])
+	elseif action == "unequip_tool" and equipped and (now - lastEquipTime) > 0.6 then
+		lastEquipTime = now
+		humanoid:UnequipTools()
+	elseif action == "use_tool" and equipped then
+		equipped:Activate()
+	elseif action == "interact" and (now - lastInteractTime) > 0.5 then
+		lastInteractTime = now
+		if prompt then
+			prompt:InputHoldBegin()
+			task.delay(0.15, function()
+				if prompt and prompt.Parent then
+					prompt:InputHoldEnd()
+				end
+			end)
+		elseif click and typeof(fireclickdetector) == "function" then
+			pcall(fireclickdetector, click)
+		end
+	end
+end
+
+toggleButton.MouseButton1Click:Connect(function()
+	enabled = not enabled
+	if enabled then
+		toggleButton.Text = "Feedforward ESN: ON"
+		toggleButton.BackgroundColor3 = Color3.fromRGB(28, 125, 82)
+	else
+		toggleButton.Text = "Feedforward ESN: OFF"
+		toggleButton.BackgroundColor3 = Color3.fromRGB(30, 34, 42)
+		if humanoid and rootPart then
+			humanoid:MoveTo(rootPart.Position)
+		end
+		statusLabel.Text = "State: Idle"
+	end
+end)
+
+RunService.Heartbeat:Connect(function(dt)
+	if not enabled or not humanoid or not rootPart then return end
+
+	decisionTimer -= dt
+	if decisionTimer > 0 then return end
+	decisionTimer = 0.2
+
+	local tools = getTools()
+	local equipped = getEquippedTool()
+	local enemyRoot, enemyDist = findNearestEnemy()
+	local prompt, click, objDist = findNearestInteractable()
+
+	local obs = buildBaseObs(enemyDist, objDist, equipped ~= nil, #tools)
+	local action = scoreActions(obs, tools, equipped, enemyRoot, enemyDist, prompt, click, objDist)
+	executeAction(action, tools, equipped, enemyRoot, prompt, click)
+
+	local actionIdx = table.find(ACTIONS, action) or 1
+	feedforwardStep(obs, actionIdx / #ACTIONS, dt)
+
+	statusLabel.Text = string.format("Act:%s | Err:%.2f | E:%.0f", action, lastError, enemyDist)
+end)
